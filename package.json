@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "check": "tsc --noEmit && wrangler deploy --dry-run --config wrangler.example.jsonc",
+    "test": "node --experimental-strip-types --test test/readonly.test.ts",
     "deploy": "wrangler deploy --config wrangler.local.jsonc",
     "secret:ssh": "wrangler secret put SSH_PRIVATE_KEY --config wrangler.local.jsonc"
   },

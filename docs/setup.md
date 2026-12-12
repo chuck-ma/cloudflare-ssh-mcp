@@ -146,6 +146,20 @@ npm run deploy -- --profile ssh-mcp-vpc
 
 认证、工具发现、连接或命令失败均使该次验收失败；不可达则报告未验收。转入 [排障表](troubleshooting.md)，修复相关问题后重新执行只读验收。不得以直连 SSH、其他 MCP 客户端或历史部署结果替代用户指定入口。
 
+## 新增第二台及以上主机（单 Worker 多机路由）
+
+当同一用户需要把多台主机接入同一个 Worker 与同一个 Access 应用时：
+
+1. **独立 Tunnel 与独立 SSH 密钥**：每台新增主机必须创建独立 Cloudflare Tunnel（严禁双机共用同一 `tunnel-token`）并在该主机运行 `bash scripts/mac-ssh.sh prepare` 生成独立主机密钥与客户端密钥。
+2. **还原并更新本地配置**：先核对线上 Worker 当前名称、环境变量、VPC binding 与版本，再在本地 `wrangler.local.jsonc`（被 Git 忽略）中保留原有主机的顶层配置不变，新增第二条 `vpc_networks` binding（如 `SSH_VPC_AIR`）及 `vars.MACHINES` JSON 映射：
+   ```json
+   {"air":{"vpc":"SSH_VPC_AIR","keySecret":"SSH_PRIVATE_KEY_AIR","user":"YOUR_SSH_USER","port":"22222","hostKey":"SHA256:...","full":false}}
+   ```
+   - 顶层 `/mcp` 与 `/mcp/ro` 代码路径保持不变，原有主机零中断。
+   - `/<machine-id>/mcp/ro` 暴露内核只读工具；未显式设置 `"full": true` 时 `/<machine-id>/mcp` 返回 404；缺失 binding 或 secret 时返回 503。
+3. **上传该机专用私钥并部署**：通过受保护通道上传新 secret（如 `npx wrangler secret put SSH_PRIVATE_KEY_AIR --config wrangler.local.jsonc`），执行 `--dry-run` 核对无误后再部署；部署后先验证原 `/mcp/ro` 正常，再验证匿名访问 `/<machine-id>/mcp/ro` 返回 Access 401。
+4. **客户端 OAuth 接入**：若 Access 应用覆盖整个 Worker 主机名，已有账号回调白名单可直接复用；仅需将 OAuth `resource` 指向 `https://<WORKER_HOST>/<machine-id>/mcp/ro` 并完成注册与验收。
+
 ## 按需撤销
 
 仅撤销用户指定的资源：移除本项目专用公钥可停止该密钥登录；移除 Worker 的 `SSH_VPC` binding 可停止其 Tunnel 访问；禁用本项目 Access 应用/策略可停止客户端接入；撤销 OAuth grant 可要求重新登录。复用的 Tunnel 或日常管理凭据不能随项目撤销而直接删除。

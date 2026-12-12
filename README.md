@@ -73,7 +73,7 @@ Worker 能执行该 SSH 用户权限范围内的任意命令。执行权限取�
 
 MCP 入口必须由仅本人可登录的 Access 策略保护。Worker 另外校验 JWT 的签名、issuer、audience、有效期及邮箱。SSH 密钥只存于 Worker Secrets；不要提交私钥、OAuth token、Tunnel token、实际本地配置或包含这些信息的截图。
 
-本项目仅支持短命令，不提供持久终端、后台任务管理、多机器选择或远程桌面画面。目标主机、SSH 服务和 Tunnel 必须在线。
+本项目仅支持短命令，不提供持久终端、后台任务管理或远程桌面画面。默认入口 `/mcp` 与 `/mcp/ro` 连接主目标主机；如需同一 Worker 管理多台主机，可通过 `MACHINES` 变量与独立 VPC Tunnel Binding 扩展 `/<machine-id>/mcp/ro`（默认只读，显式 `full: true` 才开放 `/<machine-id>/mcp`）。目标主机、SSH 服务和 Tunnel 必须在线。
 
 ## 源码结构
 
@@ -81,6 +81,8 @@ MCP 入口必须由仅本人可登录的 Access 策略保护。Worker 另外校�
 SKILL.md                     智能体执行入口
 src/index.ts                 MCP 工具注册、入口路由和错误返回
 src/auth.ts                  Access JWT 验证
+src/machines.ts              多机路由解析、目标绑定校验与按机私钥脱敏
+src/readonly.ts              macOS Seatbelt 内核只读工具（fs_read / ro_exec）
 src/ssh.ts                   VPC TCP、SSH 主机校验和命令执行
 wrangler.example.jsonc       无个人信息的配置模板
 docs/setup.md                输入、部署阶段和成功条件

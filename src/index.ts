@@ -2,19 +2,17 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { createMcpHandler } from 'agents/mcp/server';
 import { z } from 'zod';
 import { authorize, unauthorized, type AccessConfig } from './auth';
+import { formatSshError, parseMcpRoute, resolveMachineTarget } from './machines';
 import { buildFsReadCommand, buildReadOnlyExecCommand } from './readonly';
 import { execute, type SshConfig } from './ssh';
 
-interface Env extends AccessConfig, SshConfig {}
-
-function formatSshError(env: Env, error: unknown, prefix: string): string {
-  const detail = error instanceof Error ? error.message : `${prefix} failed`;
-  return [env.SSH_PRIVATE_KEY]
-    .filter(Boolean)
-    .reduce((message, secret) => message.split(secret).join('[redacted]'), detail);
+interface Env extends AccessConfig, SshConfig {
+  MACHINES?: string | Record<string, unknown>;
+  [binding: string]: unknown;
 }
 
-function registerReadOnlyTools(server: McpServer, env: Env) {
+function registerReadOnlyTools(server: McpServer, ssh: SshConfig, machineId: string | null) {
+  const targetLabel = machineId ? `remote Mac (${machineId})` : 'remote Mac';
   const roAnnotations = {
     readOnlyHint: true,
     destructiveHint: false,
@@ -23,9 +21,9 @@ function registerReadOnlyTools(server: McpServer, env: Env) {
   };
 
   server.registerTool('fs_read', {
-    title: 'Batch read file slices on remote Mac (kernel read-only)',
+    title: `Batch read file slices on ${targetLabel} (kernel read-only)`,
     description:
-      'Read line ranges from 1 to 10 regular files on the remote Mac in one call inside a kernel-enforced read-only Seatbelt sandbox (no writes, no network, credential/config/secret directories denied; requires /usr/bin/python3 on remote Mac). Returns numbered lines, totalLines, actual endLine, and file sha256 within a 22KB batch budget.',
+      `Read line ranges from 1 to 10 regular files on the ${targetLabel} in one call inside a kernel-enforced read-only Seatbelt sandbox (no writes, no network, credential/config/secret directories denied; requires /usr/bin/python3 on remote Mac). Returns numbered lines, totalLines, actual endLine, and file sha256 within a 22KB batch budget.`,
     inputSchema: z.object({
       items: z
         .array(
@@ -43,8 +41,8 @@ function registerReadOnlyTools(server: McpServer, env: Env) {
     _meta: { securitySchemes: [{ type: 'oauth2', scopes: [] }] },
   }, async ({ items, timeout_seconds }) => {
     try {
-      const command = buildFsReadCommand(items, env.SSH_USER);
-      const result = await execute(env, command, timeout_seconds);
+      const command = buildFsReadCommand(items, ssh.SSH_USER);
+      const result = await execute(ssh, command, timeout_seconds);
       if (result.exitStatus === 0 && !result.truncated && result.stdout.trim()) {
         return { content: [{ type: 'text' as const, text: result.stdout.trim() }], isError: false };
       }
@@ -54,16 +52,16 @@ function registerReadOnlyTools(server: McpServer, env: Env) {
       };
     } catch (error) {
       return {
-        content: [{ type: 'text' as const, text: `Read-only fs_read failed: ${formatSshError(env, error, 'fs_read')}` }],
+        content: [{ type: 'text' as const, text: `Read-only fs_read failed: ${formatSshError(ssh.SSH_PRIVATE_KEY, error, 'fs_read')}` }],
         isError: true,
       };
     }
   });
 
   server.registerTool('ro_exec', {
-    title: 'Run allowlisted read-only inspection command on remote Mac (kernel read-only)',
+    title: `Run allowlisted read-only inspection command on ${targetLabel} (kernel read-only)`,
     description:
-      'Execute an allowlisted read-only command (rg, read-only git status/diff/log/show/blame/rev-parse/ls-files/branch/tag, jq, wc, stat, ls, head, tail, cat, file, nl, diff, or session-inspect scripts) inside a macOS kernel read-only Seatbelt sandbox (zero writes, zero network, credential/config/secret directories denied). Pass program and args array directly without shell string syntax. Check exitStatus in JSON output (e.g. rg exitStatus=1 means no match).',
+      `Execute an allowlisted read-only command (rg, read-only git status/diff/log/show/blame/rev-parse/ls-files/branch/tag, jq, wc, stat, ls, head, tail, cat, file, nl, diff, or session-inspect scripts) on the ${targetLabel} inside a macOS kernel read-only Seatbelt sandbox (zero writes, zero network, credential/config/secret directories denied). Pass program and args array directly without shell string syntax. Check exitStatus in JSON output (e.g. rg exitStatus=1 means no match).`,
     inputSchema: z.object({
       program: z.string().min(1).max(256).describe('Allowlisted program name (e.g. rg, git, ls) or allowlisted session-inspect script path'),
       args: z.array(z.string().max(4096)).max(64).default([]).describe('Argument array passed directly without shell expansion'),
@@ -74,33 +72,35 @@ function registerReadOnlyTools(server: McpServer, env: Env) {
     _meta: { securitySchemes: [{ type: 'oauth2', scopes: [] }] },
   }, async ({ program, args, cwd, timeout_seconds }) => {
     try {
-      const command = buildReadOnlyExecCommand({ program, args, cwd }, env.SSH_USER);
-      const result = await execute(env, command, timeout_seconds);
+      const command = buildReadOnlyExecCommand({ program, args, cwd }, ssh.SSH_USER);
+      const result = await execute(ssh, command, timeout_seconds);
       return {
         content: [{ type: 'text' as const, text: JSON.stringify(result) }],
         isError: false,
       };
     } catch (error) {
       return {
-        content: [{ type: 'text' as const, text: `Read-only ro_exec failed: ${formatSshError(env, error, 'ro_exec')}` }],
+        content: [{ type: 'text' as const, text: `Read-only ro_exec failed: ${formatSshError(ssh.SSH_PRIVATE_KEY, error, 'ro_exec')}` }],
         isError: true,
       };
     }
   });
 }
 
-function createServer(env: Env, mode: 'full' | 'ro') {
+function createServer(ssh: SshConfig, mode: 'full' | 'ro', machineId: string | null) {
+  const baseName = mode === 'ro' ? 'cloudflare-ssh-ro' : 'cloudflare-ssh';
   const server = new McpServer({
-    name: mode === 'ro' ? 'cloudflare-ssh-ro' : 'cloudflare-ssh',
+    name: machineId ? `${baseName}@${machineId}` : baseName,
     version: '0.2.0',
   });
 
-  registerReadOnlyTools(server, env);
+  registerReadOnlyTools(server, ssh, machineId);
 
   if (mode === 'full') {
+    const targetLabel = machineId ? `remote host (${machineId})` : 'remote host';
     server.registerTool('ssh_exec', {
-      title: 'Execute a command on a remote host over SSH',
-      description: 'Execute one command on the owner\'s configured remote host as the configured SSH user. The target and credentials are server-side. The command uses the remote user\'s configured default shell; match its syntax or explicitly invoke the required interpreter. Each call starts a new session: working directory and environment do not persist. Commands must finish within 25 seconds. Do not automatically retry a timed-out or disconnected command: execution may already have happened. Returns stdout, stderr and exitStatus; nonempty stderr alone does not imply failure.',
+      title: `Execute a command on ${targetLabel} over SSH`,
+      description: `Execute one command on the owner's configured ${targetLabel} as the configured SSH user. The target and credentials are server-side. The command uses the remote user's configured default shell; match its syntax or explicitly invoke the required interpreter. Each call starts a new session: working directory and environment do not persist. Commands must finish within 25 seconds. Do not automatically retry a timed-out or disconnected command: execution may already have happened. Returns stdout, stderr and exitStatus; nonempty stderr alone does not imply failure.`,
       inputSchema: z.object({
         command: z.string().min(1).max(8192).describe('A command in the remote SSH user’s default shell'),
         timeout_seconds: z.number().int().min(1).max(25).default(15),
@@ -109,14 +109,14 @@ function createServer(env: Env, mode: 'full' | 'ro') {
       _meta: { securitySchemes: [{ type: 'oauth2', scopes: [] }] },
     }, async ({ command, timeout_seconds }) => {
       try {
-        const result = await execute(env, command, timeout_seconds);
+        const result = await execute(ssh, command, timeout_seconds);
         return {
           content: [{ type: 'text' as const, text: JSON.stringify(result) }],
           isError: result.exitStatus !== 0,
         };
       } catch (error) {
         return {
-          content: [{ type: 'text' as const, text: `SSH operation failed: ${formatSshError(env, error, 'SSH request')}. If execution started, its outcome may be unknown; inspect before retrying.` }],
+          content: [{ type: 'text' as const, text: `SSH operation failed: ${formatSshError(ssh.SSH_PRIVATE_KEY, error, 'SSH request')}. If execution started, its outcome may be unknown; inspect before retrying.` }],
           isError: true,
         };
       }
@@ -129,10 +129,12 @@ function createServer(env: Env, mode: 'full' | 'ro') {
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const path = new URL(request.url).pathname;
-    if (path !== '/mcp' && path !== '/mcp/ro') return new Response('Not found', { status: 404 });
+    const route = parseMcpRoute(path);
+    if (!route) return new Response('Not found', { status: 404 });
     if (!await authorize(request, env)) return unauthorized(env);
-    const mode = path === '/mcp/ro' ? 'ro' : 'full';
-    const response = await createMcpHandler(() => createServer(env, mode), {
+    const target = resolveMachineTarget(route, env);
+    if (!target.ok) return new Response(target.message, { status: target.status });
+    const response = await createMcpHandler(() => createServer(target.ssh, target.mode, target.machineId), {
       route: path,
       allowedHostnames: [new URL(env.PUBLIC_ORIGIN).hostname],
       allowedOriginHostnames: ['chatgpt.com', 'gemini.google.com'],
